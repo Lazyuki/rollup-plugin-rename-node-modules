@@ -56,6 +56,60 @@ const plugin = (
       : moduleName;
   return {
     name: "rename-external-node-modules",
+    renderChunk(code, chunk) {
+      if (!chunk.imports.some((id) => id.includes("node_modules"))) {
+        return null;
+      }
+
+      const { fileName } = chunk;
+      const newFileName = fileName.includes("node_modules")
+        ? replace(fileName)
+        : fileName;
+      const magicString = new MagicString(code);
+      const ast = this.parse(code, {
+        ecmaVersion: "latest",
+        sourceType: "module",
+      });
+
+      walk(ast, {
+        enter(node) {
+          if (importNodeTypes.includes(node.type as NodeType)) {
+            const req: any = getRequireSource(node) || getImportSource(node);
+
+            if (
+              req &&
+              typeof req.value === "string" &&
+              req.value.includes("node_modules")
+            ) {
+              const { start, end } = req;
+              // compute a new path relative to the bundle root
+              const bundlePath = replace(
+                path.join(path.dirname(fileName), req.value)
+              );
+              // and then format the path relative to the updated chunk path
+              const newPath = path.relative(
+                path.dirname(newFileName),
+                bundlePath
+              );
+
+              // add ./ to files relative to project root
+              const normalizedPath =
+                newPath.startsWith("./") || newPath.startsWith("../")
+                  ? newPath
+                  : `./${newPath}`;
+
+              magicString.overwrite(start, end, `'${normalizedPath}'`);
+            }
+          }
+        },
+      });
+
+      // Let Rollup compose these edits with earlier transforms.
+      return {
+        code: magicString.toString(),
+        map: sourceMaps ? magicString.generateMap({ hires: true }) : null,
+      };
+    },
     generateBundle(_, bundle) {
       const changedFiles: string[] = [];
       Object.entries(bundle).forEach(([fileName, chunkInfo]) => {
@@ -63,50 +117,6 @@ const plugin = (
           const newFileName = replace(fileName);
           chunkInfo.fileName = newFileName;
           changedFiles.push(fileName);
-        }
-        if ("code" in chunkInfo) {
-          if (chunkInfo.imports.some((i) => i.includes("node_modules"))) {
-            const magicString = new MagicString(chunkInfo.code);
-            const ast = this.parse(chunkInfo.code, {
-              ecmaVersion: "latest",
-              sourceType: "module",
-            });
-
-            walk(ast, {
-              enter(node) {
-                if (importNodeTypes.includes(node.type as NodeType)) {
-                  const req: any =
-                    getRequireSource(node) || getImportSource(node);
-
-                  if (req && req.value.includes("node_modules")) {
-                    const { start, end } = req;
-                    // compute a new path relative to the bundle root
-                    const bundlePath = replace(
-                      path.join(path.dirname(fileName), req.value)
-                    );
-                    // and then format the path relative to the updated chunk path
-                    const newPath = path.relative(
-                      path.dirname(chunkInfo.fileName),
-                      bundlePath
-                    );
-
-                    // add ./ to files relative to project root
-                    const normalizedPath =
-                      newPath.startsWith("./") || newPath.startsWith("../")
-                        ? newPath
-                        : `./${newPath}`;
-
-                    magicString.overwrite(start, end, `'${normalizedPath}'`);
-                  }
-                }
-              },
-            });
-
-            if (sourceMaps) {
-              chunkInfo.map = magicString.generateMap();
-            }
-            chunkInfo.code = magicString.toString();
-          }
         }
       });
       for (const fileName of changedFiles) {
